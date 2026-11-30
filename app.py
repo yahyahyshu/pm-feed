@@ -43,6 +43,7 @@ GH_STATE_FILE = "channels.json"
 DEFAULT_HANDLES = []
 SITE_HANDLES = ("fpl_iraq", "Barca_Studio_News", "YSMSPRZ72")
 SITE_POLL = ("fpl_iraq", "Barca_Studio_News")
+FIXED_FORWARD = ("fpl_iraq", "Barca_Studio_News")
 
 MAX_ITEMS = 90
 MAX_PHOTO = 3_000_000          # bytes per stored photo
@@ -497,8 +498,6 @@ async def channels_add(request):
     h = await _handle_body(request)
     if not h:
         return web.json_response({"error": "bad handle"}, status=400, headers=CORS)
-    if h.lower() in [x.lower() for x in SITE_HANDLES]:
-        return web.json_response(channels_payload(), headers=CORS)   # site channels are not managed here
     cur = channels.get(h)
     if not cur or cur["status"] == "removing":
         channels[h] = {"status": "active" if (cur and cur["status"] == "removing") else "pending", "added": int(time.time())}
@@ -512,6 +511,8 @@ async def channels_remove(request):
     if not _admin_secret_ok(request):
         return web.json_response({"error": "forbidden"}, status=403, headers=CORS)
     h = await _handle_body(request)
+    if h in FIXED_FORWARD:
+        return web.json_response(channels_payload(), headers=CORS)   # fixed forwarding channels stay
     if h in channels:
         channels[h]["status"] = "removing"
         await gh_save()
@@ -538,7 +539,10 @@ async def channels_ack(request):
 async def channels_startup(app):
     if not await gh_load():
         seed_channels()
-        await gh_save()
+    for fh in FIXED_FORWARD:
+        if fh not in channels or channels[fh]["status"] != "active":
+            channels[fh] = {"status": "active", "added": int(time.time())}
+    await gh_save()
 
 
 # ---- server-side poller for the managed (forwarding) channels: public t.me/s preview ----
