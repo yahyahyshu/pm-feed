@@ -15,5 +15,10 @@
    "status": "active",
    "added": 1796069319
   }
- ]
+ ],
+ "bot": {
+  "chat": null,
+  "owner": null,
+  "sent": []
+ }
 }
