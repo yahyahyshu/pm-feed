@@ -139,6 +139,7 @@ def add_item(ch, it):
     bucket.append(it)
     bucket.sort(key=lambda x: -x["ts"])
     del bucket[MAX_ITEMS:]
+    bot_enqueue(ch, it)
 
 
 @events.register(events.NewMessage())
@@ -366,6 +367,7 @@ async def push(request):
         "img": "",
         "vid": "",
         "isv": 1 if d.get("isv") else 0,
+        "ph": 1 if d.get("ph") else 0,
         "l": "https://t.me/%s/%s" % (ch, mid),
     }
     b64 = d.get("img_b64")
@@ -434,6 +436,11 @@ async def gh_load():
     try:
         data = json.loads(base64.b64decode(r["content"]).decode("utf-8"))
         gh_sha["v"] = r.get("sha")
+        b = data.get("bot") or {}
+        bot_cfg["chat"] = b.get("chat")
+        bot_cfg["owner"] = b.get("owner")
+        bot_sent.clear()
+        bot_sent.extend(b.get("sent") or [])
         channels.clear()
         for c in data.get("channels", []):
             h = clean_handle(c.get("handle"))
@@ -447,7 +454,9 @@ async def gh_load():
 async def gh_save():
     if not GH_TOKEN:
         return
-    content = base64.b64encode(json.dumps(channels_payload(), ensure_ascii=False, indent=1).encode("utf-8")).decode()
+    _p = channels_payload()
+    _p["bot"] = {"chat": bot_cfg.get("chat"), "owner": bot_cfg.get("owner"), "sent": list(bot_sent)[-300:]}
+    content = base64.b64encode(json.dumps(_p, ensure_ascii=False, indent=1).encode("utf-8")).decode()
     body = {"message": "channels state", "content": content, "branch": GH_STATE_BRANCH}
     if gh_sha["v"]:
         body["sha"] = gh_sha["v"]
@@ -667,9 +676,184 @@ async def poll_loop():
             await asyncio.sleep(POLL_SECONDS)
 
 
+
+# ---- Telegram bot delivery (posts of the forwarding channels -> the owner's Telegram) ----
+BOT_TOKEN = os.environ.get("BOT_TOKEN", "")
+bot_cfg = {"chat": None, "owner": None}
+bot_sent = []                  # ids already delivered (persisted, last 300)
+bot_state = {}                 # id -> {"t": text sent, "i": image sent, "run": bool}
+bot_lock = asyncio.Lock()
+BOT_MAX_AGE = 900              # never send posts older than this many seconds
+
+
+def bot_forward_channels():
+    return [h for h, v in channels.items() if v["status"] in ("pending", "active")]
+
+
+def bot_enqueue(ch, it):
+    try:
+        if not BOT_TOKEN or not bot_cfg.get("chat"):
+            return
+        if ch not in bot_forward_channels():
+            return
+        if time.time() - it["ts"] > BOT_MAX_AGE:
+            return
+        iid = it["id"]
+        st = bot_state.setdefault(iid, {"t": iid in bot_sent, "i": iid in bot_sent, "run": False})
+        if st["run"]:
+            return
+        if st["t"] and (st["i"] or not it.get("img")):
+            return
+        st["run"] = True
+        asyncio.get_event_loop().create_task(bot_deliver(ch, iid))
+    except Exception:
+        pass
+
+
+def _find_item(ch, iid):
+    return next((x for x in cache.get(ch, []) if x["id"] == iid), None)
+
+
+async def bot_api(sess, method, data=None, form=None):
+    url = "https://api.telegram.org/bot%s/%s" % (BOT_TOKEN, method)
+    try:
+        if form is not None:
+            async with sess.post(url, data=form, timeout=30) as r:
+                return await r.json()
+        async with sess.post(url, json=data or {}, timeout=30) as r:
+            return await r.json()
+    except Exception:
+        return None
+
+
+async def bot_send_photo(sess, it, caption):
+    from aiohttp import FormData
+    chat = bot_cfg["chat"]
+    key = it["id"]
+    blob = media.get(key)
+    if blob:
+        f = FormData()
+        f.add_field("chat_id", str(chat))
+        if caption:
+            f.add_field("caption", caption)
+        f.add_field("photo", blob[0], filename="p.jpg", content_type=blob[1])
+        return await bot_api(sess, "sendPhoto", form=f)
+    url = it.get("img") or ""
+    if url.startswith("http"):
+        d = {"chat_id": chat, "photo": url}
+        if caption:
+            d["caption"] = caption
+        return await bot_api(sess, "sendPhoto", data=d)
+    return None
+
+
+async def bot_deliver(ch, iid):
+    st = bot_state[iid]
+    try:
+        async with bot_lock:
+            async with ClientSession() as sess:
+                it = _find_item(ch, iid)
+                if not it:
+                    return
+                if not st["t"]:
+                    if it.get("ph") and not it.get("img"):          # photo post: give the image a few seconds
+                        for _ in range(16):
+                            await asyncio.sleep(0.4)
+                            it = _find_item(ch, iid) or it
+                            if it.get("img"):
+                                break
+                    text = (it.get("text") or "").strip()
+                    if it.get("isv"):
+                        text = (text + "\n\n" + it["l"]).strip()
+                    chat = bot_cfg["chat"]
+                    ok = False
+                    if it.get("img"):
+                        if text and len(text) <= 1024:
+                            r = await bot_send_photo(sess, it, text)
+                            ok = bool(r and r.get("ok"))
+                        else:
+                            r = await bot_send_photo(sess, it, "")
+                            ok = bool(r and r.get("ok"))
+                            if ok and text:
+                                await bot_api(sess, "sendMessage", {"chat_id": chat, "text": text[:4096]})
+                        st["i"] = ok
+                    elif text:
+                        r = await bot_api(sess, "sendMessage", {"chat_id": chat, "text": text[:4096]})
+                        ok = bool(r and r.get("ok"))
+                    else:
+                        ok = True
+                    if ok:
+                        st["t"] = True
+                        bot_sent.append(iid)
+                        del bot_sent[:-300]
+                        asyncio.get_event_loop().create_task(gh_save())
+                else:
+                    it = _find_item(ch, iid) or it
+                    if it.get("img") and not st["i"]:               # image arrived after the text: follow-up photo
+                        r = await bot_send_photo(sess, it, "")
+                        if r and r.get("ok"):
+                            st["i"] = True
+    except Exception:
+        pass
+    finally:
+        st["run"] = False
+        it2 = _find_item(ch, iid)
+        if it2 and st["t"] and it2.get("img") and not st["i"]:
+            bot_enqueue(ch, it2)
+
+
+async def bot_updates_loop():
+    """Long-poll the bot for the owner's /start so we learn the chat id."""
+    off = 0
+    async with ClientSession() as sess:
+        while True:
+            if not BOT_TOKEN:
+                await asyncio.sleep(30)
+                continue
+            r = await bot_api(sess, "getUpdates", {"offset": off, "timeout": 25, "allowed_updates": ["message"]})
+            if not r or not r.get("ok"):
+                await asyncio.sleep(5)
+                continue
+            for u in r.get("result", []):
+                off = u["update_id"] + 1
+                m = u.get("message") or {}
+                frm = (m.get("from") or {}).get("id")
+                chat = (m.get("chat") or {}).get("id")
+                if not chat or not frm or (m.get("chat") or {}).get("type") != "private":
+                    continue
+                owner = bot_cfg.get("owner")
+                if owner and int(owner) != int(frm):
+                    continue                      # only the owner can switch the bot on
+                if not owner:
+                    continue                      # owner id must be set first (admin endpoint)
+                if str(m.get("text", "")).startswith("/start"):
+                    bot_cfg["chat"] = chat
+                    await gh_save()
+                    await bot_api(sess, "sendMessage", {"chat_id": chat, "text": "تم التشغيل ✅"})
+
+
+async def bot_owner(request):
+    if not _admin_ok(request):
+        return web.Response(status=403, headers=CORS)
+    try:
+        bot_cfg["owner"] = int(request.query.get("id", ""))
+    except Exception:
+        return web.json_response({"error": "bad id"}, status=400, headers=CORS)
+    await gh_save()
+    return web.json_response({"ok": True, "owner_set": True, "chat_set": bool(bot_cfg.get("chat"))}, headers=CORS)
+
+
+async def bot_status(request):
+    if not _admin_ok(request):
+        return web.Response(status=403, headers=CORS)
+    return web.json_response({"token": bool(BOT_TOKEN), "owner_set": bool(bot_cfg.get("owner")),
+                              "chat_set": bool(bot_cfg.get("chat")), "sent": len(bot_sent)}, headers=CORS)
+
+
 async def start_bg(app):
     app["tg"] = asyncio.create_task(telegram_loop())
     app["poll"] = asyncio.create_task(poll_loop())
+    app["botu"] = asyncio.create_task(bot_updates_loop())
 
 
 async def stop_bg(app):
@@ -683,6 +867,8 @@ app.router.add_get("/", feed)
 app.router.add_get("/feed", feed)
 app.router.add_get("/m/{key:.*}", media_handler)
 app.router.add_get("/healthz", health)
+app.router.add_get("/bot/owner", bot_owner)
+app.router.add_get("/bot/status", bot_status)
 app.router.add_post("/push", push)
 app.router.add_get("/channels", channels_get)
 app.router.add_post("/channels/add", channels_add)
