@@ -16,7 +16,9 @@ Env:
   PORT                     http port
 """
 import asyncio
+import base64
 import io
+import json
 import os
 import time
 from collections import OrderedDict
@@ -336,6 +338,40 @@ async def qr_session(request):
     return web.json_response({"session": qr_state["session"]})
 
 
+async def push(request):
+    if not _admin_ok(request):
+        return web.Response(status=403, headers=CORS)
+    try:
+        d = json.loads(await request.text())
+    except Exception:
+        return web.Response(status=400, headers=CORS)
+    ch = str(d.get("ch") or "")
+    mid = str(d.get("mid") or "")
+    if not ch or not mid:
+        return web.Response(status=400, headers=CORS)
+    it = {
+        "id": "%s/%s" % (ch, mid),
+        "ts": int(d.get("ts") or time.time()),
+        "text": str(d.get("text") or ""),
+        "img": "",
+        "vid": "",
+        "isv": 1 if d.get("isv") else 0,
+        "l": "https://t.me/%s/%s" % (ch, mid),
+    }
+    b64 = d.get("img_b64")
+    if b64:
+        try:
+            if put_media(it["id"], base64.b64decode(b64)):
+                it["img"] = media_url(it["id"])
+        except Exception:
+            pass
+    bucket = cache.setdefault(ch, [])
+    bucket[:] = [x for x in bucket if x["id"] != it["id"]]
+    add_item(ch, it)
+    last_post["ts"] = it["ts"]
+    return web.json_response({"ok": True, "id": it["id"]}, headers=CORS)
+
+
 async def start_bg(app):
     app["tg"] = asyncio.create_task(telegram_loop())
 
@@ -351,6 +387,7 @@ app.router.add_get("/", feed)
 app.router.add_get("/feed", feed)
 app.router.add_get("/m/{key:.*}", media_handler)
 app.router.add_get("/healthz", health)
+app.router.add_post("/push", push)
 app.router.add_get("/qr/start", qr_start)
 app.router.add_get("/qr.png", qr_png)
 app.router.add_get("/qr/status", qr_status)
