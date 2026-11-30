@@ -565,7 +565,9 @@ def parse_preview(h, page):
                 ts = int(datetime.fromisoformat(tm.group(1)).timestamp())
             except Exception:
                 pass
-        tx = re.search(r'<div class="tgme_widget_message_text[^"]*"[^>]*>(.*?)</div>', p, re.S)
+        # drop the quoted reply preview so only the message's own text is used
+        p = re.sub(r'<a class="tgme_widget_message_reply[^"]*".*?</a>', '', p, flags=re.S)
+        tx = re.search(r'<div class="tgme_widget_message_text js-message_text[^"]*"[^>]*>(.*?)</div>', p, re.S) or re.search(r'<div class="tgme_widget_message_text(?![^"]*js-message_reply_text)[^"]*"[^>]*>(.*?)</div>', p, re.S)
         im = re.search(r"tgme_widget_message_photo_wrap[^>]*background-image:url\('([^']+)'\)", p)
         out.append({"mid": mid, "ts": ts, "text": _strip(tx.group(1)) if tx else "",
                     "img": im.group(1) if im else "", "isv": 1 if "tgme_widget_message_video" in p else 0})
