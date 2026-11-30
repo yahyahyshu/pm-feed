@@ -518,7 +518,8 @@ async def channels_ack(request):
     if h in channels:
         if st == "deleted":
             channels.pop(h, None)
-            cache.pop(h, None)
+            if h not in ("fpl_iraq", "Barca_Studio_News", "YSMSPRZ72"):
+                cache.pop(h, None)
         elif st in ("active", "pending", "removing"):
             channels[h]["status"] = st
         await gh_save()
