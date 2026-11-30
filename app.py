@@ -42,6 +42,7 @@ GH_STATE_BRANCH = os.environ.get("GH_STATE_BRANCH", "state")
 GH_STATE_FILE = "channels.json"
 DEFAULT_HANDLES = []
 SITE_HANDLES = ("fpl_iraq", "Barca_Studio_News", "YSMSPRZ72")
+SITE_POLL = ("fpl_iraq", "Barca_Studio_News")
 
 MAX_ITEMS = 90
 MAX_PHOTO = 700_000          # bytes per stored photo
@@ -491,6 +492,8 @@ async def channels_add(request):
     h = await _handle_body(request)
     if not h:
         return web.json_response({"error": "bad handle"}, status=400, headers=CORS)
+    if h.lower() in [x.lower() for x in SITE_HANDLES]:
+        return web.json_response(channels_payload(), headers=CORS)   # site channels are not managed here
     cur = channels.get(h)
     if not cur or cur["status"] == "removing":
         channels[h] = {"status": "active" if (cur and cur["status"] == "removing") else "pending", "added": int(time.time())}
@@ -569,6 +572,22 @@ def parse_preview(h, page):
     return out
 
 
+async def preview_item(sess, h, m):
+    it = {"id": "%s/%s" % (h, m["mid"]), "ts": m["ts"], "text": m["text"], "img": "", "vid": "",
+          "isv": m["isv"], "l": "https://t.me/%s/%s" % (h, m["mid"]), "seen_at": int(time.time())}
+    if m["img"]:
+        it["img"] = m["img"]
+        try:
+            async with sess.get(m["img"], timeout=6) as r:
+                if r.status == 200:
+                    data = await r.read()
+                    if put_media(it["id"], data):
+                        it["img"] = media_url(it["id"])
+        except Exception:
+            pass
+    return it
+
+
 async def poll_one(sess, h):
     try:
         async with sess.get("https://t.me/s/%s" % h, headers={"User-Agent": "Mozilla/5.0"}, timeout=8) as r:
@@ -582,13 +601,17 @@ async def poll_one(sess, h):
         poll_fail[h] = poll_fail.get(h, 0) + 1
         return
     top = max(m["mid"] for m in msgs)
+    have = {x["id"] for x in cache.get(h, [])}
     if h not in seen_max:
-        seen_max[h] = top          # new posts only, no backfill
+        seen_max[h] = top
+        if h in SITE_HANDLES:          # site feeds: fill the cache with the latest posts at start
+            for m in sorted(msgs, key=lambda x: x["mid"]):
+                if "%s/%s" % (h, m["mid"]) not in have:
+                    add_item(h, await preview_item(sess, h, m))
     else:
         for m in sorted(msgs, key=lambda x: x["mid"]):
-            if m["mid"] > seen_max[h]:
-                it = {"id": "%s/%s" % (h, m["mid"]), "ts": m["ts"], "text": m["text"], "img": m["img"],
-                      "vid": "", "isv": m["isv"], "l": "https://t.me/%s/%s" % (h, m["mid"])}
+            if m["mid"] > seen_max[h] and "%s/%s" % (h, m["mid"]) not in have:
+                it = await preview_item(sess, h, m)
                 add_item(h, it)
                 last_post["ts"] = it["ts"]
         seen_max[h] = max(seen_max[h], top)
@@ -612,7 +635,7 @@ async def poll_loop():
                         changed = True
                 if changed:
                     await gh_save()
-                hs = [h for h, v in channels.items() if v["status"] in ("pending", "active") and h not in SITE_HANDLES]
+                hs = [h for h, v in channels.items() if v["status"] in ("pending", "active") and h not in SITE_HANDLES] + list(SITE_POLL)
                 if hs:
                     await asyncio.gather(*[poll_one(sess, h) for h in hs])
             except Exception:
