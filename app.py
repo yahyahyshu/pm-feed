@@ -40,7 +40,8 @@ GH_TOKEN = os.environ.get("GH_TOKEN", "")
 GH_REPO = os.environ.get("GH_REPO", "yahyahyshu/pm-feed")
 GH_STATE_BRANCH = os.environ.get("GH_STATE_BRANCH", "state")
 GH_STATE_FILE = "channels.json"
-DEFAULT_HANDLES = ["fpl_iraq", "Barca_Studio_News", "Offsideahdaff"]
+DEFAULT_HANDLES = []
+SITE_HANDLES = ("fpl_iraq", "Barca_Studio_News", "YSMSPRZ72")
 
 MAX_ITEMS = 90
 MAX_PHOTO = 700_000          # bytes per stored photo
@@ -532,8 +533,96 @@ async def channels_startup(app):
         await gh_save()
 
 
+# ---- server-side poller for the managed (forwarding) channels: public t.me/s preview ----
+import html as _html
+POLL_SECONDS = 5
+seen_max = {}
+poll_fail = {}
+
+
+def _strip(t):
+    t = re.sub(r"<br\s*/?>", "\n", t)
+    t = re.sub(r"<[^>]+>", "", t)
+    return _html.unescape(t).strip()
+
+
+def parse_preview(h, page):
+    out = []
+    parts = re.split(r'(?=<div class="tgme_widget_message [^"]*" data-post=")', page)
+    for p in parts:
+        m = re.match(r'<div class="tgme_widget_message [^"]*" data-post="([^"/]+)/(\d+)"', p)
+        if not m or m.group(1).lower() != h.lower():
+            continue
+        mid = int(m.group(2))
+        tm = re.search(r'<time[^>]*datetime="([^"]+)"', p)
+        ts = int(time.time())
+        if tm:
+            try:
+                from datetime import datetime
+                ts = int(datetime.fromisoformat(tm.group(1)).timestamp())
+            except Exception:
+                pass
+        tx = re.search(r'<div class="tgme_widget_message_text[^"]*"[^>]*>(.*?)</div>', p, re.S)
+        im = re.search(r"tgme_widget_message_photo_wrap[^>]*background-image:url\('([^']+)'\)", p)
+        out.append({"mid": mid, "ts": ts, "text": _strip(tx.group(1)) if tx else "",
+                    "img": im.group(1) if im else "", "isv": 1 if "tgme_widget_message_video" in p else 0})
+    return out
+
+
+async def poll_one(sess, h):
+    try:
+        async with sess.get("https://t.me/s/%s" % h, headers={"User-Agent": "Mozilla/5.0"}, timeout=8) as r:
+            if r.status != 200:
+                return
+            page = await r.text()
+    except Exception:
+        return
+    msgs = parse_preview(h, page)
+    if not msgs:
+        poll_fail[h] = poll_fail.get(h, 0) + 1
+        return
+    top = max(m["mid"] for m in msgs)
+    if h not in seen_max:
+        seen_max[h] = top          # new posts only, no backfill
+    else:
+        for m in sorted(msgs, key=lambda x: x["mid"]):
+            if m["mid"] > seen_max[h]:
+                it = {"id": "%s/%s" % (h, m["mid"]), "ts": m["ts"], "text": m["text"], "img": m["img"],
+                      "vid": "", "isv": m["isv"], "l": "https://t.me/%s/%s" % (h, m["mid"])}
+                add_item(h, it)
+                last_post["ts"] = it["ts"]
+        seen_max[h] = max(seen_max[h], top)
+    if channels.get(h, {}).get("status") == "pending":
+        channels[h]["status"] = "active"
+        await gh_save()
+
+
+async def poll_loop():
+    await asyncio.sleep(2)
+    async with ClientSession() as sess:
+        while True:
+            try:
+                changed = False
+                for h in list(channels.keys()):
+                    if channels[h]["status"] == "removing":
+                        channels.pop(h, None)
+                        seen_max.pop(h, None)
+                        if h not in SITE_HANDLES:
+                            cache.pop(h, None)
+                        changed = True
+                if changed:
+                    await gh_save()
+                hs = [h for h, v in channels.items() if v["status"] in ("pending", "active") and h not in SITE_HANDLES]
+                if hs:
+                    await asyncio.gather(*[poll_one(sess, h) for h in hs])
+            except Exception:
+                pass
+            await asyncio.sleep(POLL_SECONDS)
+
+
 async def start_bg(app):
     app["tg"] = asyncio.create_task(telegram_loop())
+    app["poll"] = asyncio.create_task(poll_loop())
 
 
 async def stop_bg(app):
