@@ -45,7 +45,7 @@ SITE_HANDLES = ("fpl_iraq", "Barca_Studio_News", "YSMSPRZ72")
 SITE_POLL = ("fpl_iraq", "Barca_Studio_News")
 
 MAX_ITEMS = 90
-MAX_PHOTO = 700_000          # bytes per stored photo
+MAX_PHOTO = 3_000_000          # bytes per stored photo
 MEDIA_BUDGET = 40_000_000    # total bytes of stored photos
 
 CORS = {
@@ -375,6 +375,11 @@ async def push(request):
         except Exception:
             pass
     bucket = cache.setdefault(ch, [])
+    prev = next((x for x in bucket if x["id"] == it["id"]), None)
+    if prev:
+        if prev.get("img") and not it["img"]:
+            it["img"] = prev["img"]
+        it["ts"] = prev["ts"]
     bucket[:] = [x for x in bucket if x["id"] != it["id"]]
     add_item(ch, it)
     last_post["ts"] = it["ts"]
@@ -604,6 +609,13 @@ async def poll_one(sess, h):
         return
     top = max(m["mid"] for m in msgs)
     have = {x["id"] for x in cache.get(h, [])}
+    for m in msgs:                      # tab-sourced item missing its photo: fill from the preview
+        k = "%s/%s" % (h, m["mid"])
+        if m["img"] and k in have:
+            ex = next((x for x in cache.get(h, []) if x["id"] == k), None)
+            if ex is not None and not ex.get("img") and not ex.get("seen_at"):
+                pi = await preview_item(sess, h, m)
+                ex["img"] = pi["img"]
     if h not in seen_max:
         seen_max[h] = top
         if h in SITE_HANDLES:          # site feeds: fill the cache with the latest posts at start
