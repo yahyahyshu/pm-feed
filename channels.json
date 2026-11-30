@@ -1,11 +1,6 @@
 {
  "channels": [
   {
-   "handle": "Barca_Studio_News",
-   "status": "removing",
-   "added": 1796062684
-  },
-  {
    "handle": "EPL4LEAGUE",
    "status": "active",
    "added": 1796063288
