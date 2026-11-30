@@ -16,6 +16,7 @@ Env:
   PORT                     http port
 """
 import asyncio
+import io
 import os
 import time
 from collections import OrderedDict
@@ -31,6 +32,7 @@ CHANNELS = [c.strip() for c in os.environ.get("CHANNELS", "fpl_iraq,OffsideOffsi
 UPSTREAM = os.environ.get("UPSTREAM", "https://icy-union-d0e4.yhykhlyfthsynmhmwd.workers.dev/")
 PUBLIC_BASE = os.environ.get("PUBLIC_BASE", "").rstrip("/")
 PORT = int(os.environ.get("PORT", "8080"))
+ADMIN_KEY = os.environ.get("PM_ADMIN_KEY", "")
 
 MAX_ITEMS = 90
 MAX_PHOTO = 700_000          # bytes per stored photo
@@ -49,6 +51,7 @@ client = None
 connected = False
 started_at = time.time()
 last_post = {"ts": 0}
+qr_state = {"url": "", "png": b"", "authorized": False, "session": "", "error": ""}
 
 
 def item_id(ch, msg):
@@ -256,6 +259,83 @@ async def health(request):
     }, headers=CORS)
 
 
+
+async def _qr_flow():
+    global client, connected
+    try:
+        import qrcode
+
+        def render(url):
+            buf = io.BytesIO()
+            qrcode.make(url).save(buf, format="PNG")
+            qr_state["png"] = buf.getvalue()
+            qr_state["url"] = url
+
+        c = TelegramClient(StringSession(), API_ID, API_HASH)
+        await c.connect()
+        qr = await c.qr_login()
+        render(qr.url)
+        deadline = time.time() + 900
+        while time.time() < deadline:
+            try:
+                await asyncio.wait_for(qr.wait(timeout=25), timeout=30)
+                break
+            except Exception:
+                await qr.recreate()
+                render(qr.url)
+        if await c.is_user_authorized():
+            qr_state["session"] = c.session.save()
+            qr_state["authorized"] = True
+            client = c
+            connected = True
+            for ch in CHANNELS:
+                await warm(ch)
+            c.add_event_handler(on_new)
+        else:
+            qr_state["error"] = "not authorized in time"
+    except Exception as e:
+        qr_state["error"] = repr(e)
+
+
+def _admin_ok(request):
+    return bool(ADMIN_KEY) and request.query.get("k") == ADMIN_KEY
+
+
+async def qr_start(request):
+    if not _admin_ok(request):
+        return web.Response(status=403)
+    asyncio.create_task(_qr_flow())
+    return web.json_response({"started": True})
+
+
+async def qr_png(request):
+    if not _admin_ok(request):
+        return web.Response(status=403)
+    if not qr_state["png"]:
+        return web.Response(status=404)
+    return web.Response(body=qr_state["png"], content_type="image/png", headers={"Cache-Control": "no-store"})
+
+
+async def qr_status(request):
+    if not _admin_ok(request):
+        return web.Response(status=403)
+    return web.json_response({
+        "authorized": qr_state["authorized"],
+        "has_qr": bool(qr_state["png"]),
+        "error": qr_state["error"],
+        "session_len": len(qr_state["session"]),
+        "url": qr_state["url"],
+    })
+
+
+async def qr_session(request):
+    if not _admin_ok(request):
+        return web.Response(status=403)
+    if not qr_state["session"]:
+        return web.Response(status=404)
+    return web.json_response({"session": qr_state["session"]})
+
+
 async def start_bg(app):
     app["tg"] = asyncio.create_task(telegram_loop())
 
@@ -271,6 +351,10 @@ app.router.add_get("/", feed)
 app.router.add_get("/feed", feed)
 app.router.add_get("/m/{key:.*}", media_handler)
 app.router.add_get("/healthz", health)
+app.router.add_get("/qr/start", qr_start)
+app.router.add_get("/qr.png", qr_png)
+app.router.add_get("/qr/status", qr_status)
+app.router.add_get("/qr/session", qr_session)
 app.on_startup.append(start_bg)
 app.on_cleanup.append(stop_bg)
 
