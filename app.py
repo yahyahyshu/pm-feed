@@ -35,6 +35,12 @@ UPSTREAM = os.environ.get("UPSTREAM", "https://icy-union-d0e4.yhykhlyfthsynmhmwd
 PUBLIC_BASE = os.environ.get("PUBLIC_BASE", "").rstrip("/")
 PORT = int(os.environ.get("PORT", "8080"))
 ADMIN_KEY = os.environ.get("PM_ADMIN_KEY", "")
+ADMIN_SECRET = os.environ.get("ADMIN_SECRET", "")
+GH_TOKEN = os.environ.get("GH_TOKEN", "")
+GH_REPO = os.environ.get("GH_REPO", "yahyahyshu/pm-feed")
+GH_STATE_BRANCH = os.environ.get("GH_STATE_BRANCH", "state")
+GH_STATE_FILE = "channels.json"
+DEFAULT_HANDLES = ["fpl_iraq", "Barca_Studio_News", "Offsideahdaff"]
 
 MAX_ITEMS = 90
 MAX_PHOTO = 700_000          # bytes per stored photo
@@ -42,7 +48,8 @@ MEDIA_BUDGET = 40_000_000    # total bytes of stored photos
 
 CORS = {
     "Access-Control-Allow-Origin": "*",
-    "Access-Control-Allow-Headers": "*",
+    "Access-Control-Allow-Headers": "Content-Type, X-Admin",
+    "Access-Control-Allow-Methods": "GET, POST, OPTIONS",
     "Cache-Control": "no-store",
 }
 
@@ -372,6 +379,158 @@ async def push(request):
     return web.json_response({"ok": True, "id": it["id"]}, headers=CORS)
 
 
+# ---- managed channel list (handle -> {status, added}) ----
+import hmac
+import re
+
+channels = OrderedDict()
+gh_sha = {"v": None}
+HANDLE_RE = re.compile(r"^[A-Za-z0-9_]{4,64}$")
+
+
+def clean_handle(h):
+    h = str(h or "").strip()
+    h = re.sub(r"^(https?://)?(t\.me|telegram\.me)/", "", h, flags=re.I)
+    h = h.lstrip("@").split("/")[0].split("?")[0]
+    return h if HANDLE_RE.match(h) else ""
+
+
+def seed_channels():
+    for h in DEFAULT_HANDLES:
+        channels.setdefault(h, {"status": "active", "added": int(time.time())})
+
+
+def channels_payload():
+    return {"channels": [{"handle": h, "status": v["status"], "added": v["added"]} for h, v in channels.items()]}
+
+
+async def gh_call(method, path, body=None):
+    if not GH_TOKEN:
+        return None
+    url = "https://api.github.com/repos/%s/%s" % (GH_REPO, path)
+    hdr = {"Authorization": "Bearer " + GH_TOKEN, "Accept": "application/vnd.github+json", "User-Agent": "pm-feed"}
+    try:
+        async with ClientSession() as s:
+            async with s.request(method, url, headers=hdr, json=body, timeout=15) as r:
+                if r.status >= 300:
+                    return {"_status": r.status}
+                return await r.json()
+    except Exception:
+        return None
+
+
+async def gh_load():
+    r = await gh_call("GET", "contents/%s?ref=%s" % (GH_STATE_FILE, GH_STATE_BRANCH))
+    if not r or "_status" in r:
+        return False
+    try:
+        data = json.loads(base64.b64decode(r["content"]).decode("utf-8"))
+        gh_sha["v"] = r.get("sha")
+        channels.clear()
+        for c in data.get("channels", []):
+            h = clean_handle(c.get("handle"))
+            if h:
+                channels[h] = {"status": c.get("status", "active"), "added": int(c.get("added") or time.time())}
+        return True
+    except Exception:
+        return False
+
+
+async def gh_save():
+    if not GH_TOKEN:
+        return
+    content = base64.b64encode(json.dumps(channels_payload(), ensure_ascii=False, indent=1).encode("utf-8")).decode()
+    body = {"message": "channels state", "content": content, "branch": GH_STATE_BRANCH}
+    if gh_sha["v"]:
+        body["sha"] = gh_sha["v"]
+    r = await gh_call("PUT", "contents/%s" % GH_STATE_FILE, body)
+    if r and "_status" in r and r["_status"] in (404, 409, 422):
+        # branch missing or stale sha: refresh sha, or create branch from default
+        await gh_load()
+        if gh_sha["v"]:
+            body["sha"] = gh_sha["v"]
+        else:
+            body.pop("sha", None)
+            repo = await gh_call("GET", "")
+            base = (repo or {}).get("default_branch", "main")
+            ref = await gh_call("GET", "git/ref/heads/%s" % base)
+            sha = ((ref or {}).get("object") or {}).get("sha")
+            if sha:
+                await gh_call("POST", "git/refs", {"ref": "refs/heads/%s" % GH_STATE_BRANCH, "sha": sha})
+        r = await gh_call("PUT", "contents/%s" % GH_STATE_FILE, body)
+    if r and "content" in r:
+        gh_sha["v"] = r["content"].get("sha")
+
+
+def _admin_secret_ok(request):
+    return bool(ADMIN_SECRET) and hmac.compare_digest(request.headers.get("X-Admin", ""), ADMIN_SECRET)
+
+
+async def preflight(request):
+    return web.Response(status=204, headers=CORS)
+
+
+async def channels_get(request):
+    return web.json_response(channels_payload(), headers=CORS)
+
+
+async def _handle_body(request):
+    try:
+        d = json.loads(await request.text())
+    except Exception:
+        return ""
+    return clean_handle(d.get("handle"))
+
+
+async def channels_add(request):
+    if not ADMIN_SECRET:
+        return web.json_response({"error": "admin secret not configured"}, status=503, headers=CORS)
+    if not _admin_secret_ok(request):
+        return web.json_response({"error": "forbidden"}, status=403, headers=CORS)
+    h = await _handle_body(request)
+    if not h:
+        return web.json_response({"error": "bad handle"}, status=400, headers=CORS)
+    cur = channels.get(h)
+    if not cur or cur["status"] == "removing":
+        channels[h] = {"status": "active" if (cur and cur["status"] == "removing") else "pending", "added": int(time.time())}
+        await gh_save()
+    return web.json_response(channels_payload(), headers=CORS)
+
+
+async def channels_remove(request):
+    if not ADMIN_SECRET:
+        return web.json_response({"error": "admin secret not configured"}, status=503, headers=CORS)
+    if not _admin_secret_ok(request):
+        return web.json_response({"error": "forbidden"}, status=403, headers=CORS)
+    h = await _handle_body(request)
+    if h in channels:
+        channels[h]["status"] = "removing"
+        await gh_save()
+    return web.json_response(channels_payload(), headers=CORS)
+
+
+async def channels_ack(request):
+    """Watcher-only (push key): status active | deleted for a handle."""
+    if not _admin_ok(request):
+        return web.Response(status=403, headers=CORS)
+    h = clean_handle(request.query.get("handle"))
+    st = request.query.get("status")
+    if h in channels:
+        if st == "deleted":
+            channels.pop(h, None)
+            cache.pop(h, None)
+        elif st in ("active", "pending", "removing"):
+            channels[h]["status"] = st
+        await gh_save()
+    return web.json_response(channels_payload(), headers=CORS)
+
+
+async def channels_startup(app):
+    if not await gh_load():
+        seed_channels()
+        await gh_save()
+
+
 async def start_bg(app):
     app["tg"] = asyncio.create_task(telegram_loop())
 
@@ -388,10 +547,16 @@ app.router.add_get("/feed", feed)
 app.router.add_get("/m/{key:.*}", media_handler)
 app.router.add_get("/healthz", health)
 app.router.add_post("/push", push)
+app.router.add_get("/channels", channels_get)
+app.router.add_post("/channels/add", channels_add)
+app.router.add_post("/channels/remove", channels_remove)
+app.router.add_get("/channels/ack", channels_ack)
+app.router.add_route("OPTIONS", "/{tail:.*}", preflight)
 app.router.add_get("/qr/start", qr_start)
 app.router.add_get("/qr.png", qr_png)
 app.router.add_get("/qr/status", qr_status)
 app.router.add_get("/qr/session", qr_session)
+app.on_startup.append(channels_startup)
 app.on_startup.append(start_bg)
 app.on_cleanup.append(stop_bg)
 
