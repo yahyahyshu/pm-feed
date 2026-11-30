@@ -1,11 +1,6 @@
 {
  "channels": [
   {
-   "handle": "fpl_iraq",
-   "status": "removing",
-   "added": 1796062684
-  },
-  {
    "handle": "Barca_Studio_News",
    "status": "removing",
    "added": 1796062684
