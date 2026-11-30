@@ -608,6 +608,12 @@ async def poll_one(sess, h):
             for m in sorted(msgs, key=lambda x: x["mid"]):
                 if "%s/%s" % (h, m["mid"]) not in have:
                     add_item(h, await preview_item(sess, h, m))
+        else:                          # forwarding channels: after a restart, catch posts from the last 3 minutes
+            for m in sorted(msgs, key=lambda x: x["mid"]):
+                if m.get("ts", 0) > time.time() - 180 and "%s/%s" % (h, m["mid"]) not in have:
+                    it = await preview_item(sess, h, m)
+                    add_item(h, it)
+                    last_post["ts"] = it["ts"]
     else:
         for m in sorted(msgs, key=lambda x: x["mid"]):
             if m["mid"] > seen_max[h] and "%s/%s" % (h, m["mid"]) not in have:
